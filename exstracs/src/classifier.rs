@@ -29,10 +29,10 @@ pub enum Predicate {
 impl Predicate {
     pub fn matches(&self, value: Value) -> bool {
         match (*self, value) {
-            (_, Value::Missing) => true,
+            (_, Value::Missing) => false,
             (Predicate::Equals(expected), Value::Discrete(actual)) => expected == actual,
             (Predicate::Interval { low, high }, Value::Continuous(actual)) => {
-                low <= actual && actual <= high
+                low < actual && actual < high
             }
             _ => false,
         }
@@ -136,11 +136,24 @@ impl Condition {
     }
 
     pub fn is_more_general(&self, other: &Condition) -> bool {
+        if self.specs.len() >= other.specs.len() {
+            return false;
+        }
         self.specs.iter().all(|(attribute, predicate)| {
-            other
-                .get(*attribute)
-                .is_some_and(|inner| predicate.contains(inner))
-        }) && self != other
+            other.get(*attribute).is_some_and(|inner| match (predicate, inner) {
+                (
+                    Predicate::Interval {
+                        low: outer_low,
+                        high: outer_high,
+                    },
+                    Predicate::Interval {
+                        low: inner_low,
+                        high: inner_high,
+                    },
+                ) => outer_low >= inner_low && outer_high <= inner_high,
+                _ => true,
+            })
+        })
     }
 
     pub fn cover<R: Rng + ?Sized>(
@@ -317,24 +330,24 @@ mod tests {
     }
 
     #[test]
-    fn equals_matches_same_discrete_value_and_missing() {
+    fn equals_matches_same_discrete_value_only() {
         let predicate = Predicate::Equals(2);
         assert!(predicate.matches(Value::Discrete(2)));
         assert!(!predicate.matches(Value::Discrete(1)));
         assert!(!predicate.matches(Value::Continuous(2.0)));
-        assert!(predicate.matches(Value::Missing));
+        assert!(!predicate.matches(Value::Missing));
     }
 
     #[test]
-    fn interval_bounds_are_inclusive() {
+    fn interval_bounds_are_strict_and_missing_never_matches() {
         let predicate = interval(1.0, 3.0);
-        assert!(predicate.matches(Value::Continuous(1.0)));
+        assert!(!predicate.matches(Value::Continuous(1.0)));
         assert!(predicate.matches(Value::Continuous(2.0)));
-        assert!(predicate.matches(Value::Continuous(3.0)));
+        assert!(!predicate.matches(Value::Continuous(3.0)));
         assert!(!predicate.matches(Value::Continuous(0.999)));
         assert!(!predicate.matches(Value::Continuous(3.001)));
         assert!(!predicate.matches(Value::Discrete(2)));
-        assert!(predicate.matches(Value::Missing));
+        assert!(!predicate.matches(Value::Missing));
     }
 
     #[test]
@@ -474,7 +487,7 @@ mod tests {
         assert!(condition.matches(&row()));
         let mut with_missing = row();
         with_missing[1] = Value::Missing;
-        assert!(condition.matches(&with_missing));
+        assert!(!condition.matches(&with_missing));
         let mut outside = row();
         outside[1] = Value::Continuous(5.5);
         assert!(!condition.matches(&outside));
@@ -495,11 +508,14 @@ mod tests {
     }
 
     #[test]
-    fn more_general_with_wider_interval() {
-        let wide = Condition::from_specs(vec![(1, interval(0.0, 10.0))]);
-        let narrow = Condition::from_specs(vec![(1, interval(2.0, 4.0))]);
-        assert!(wide.is_more_general(&narrow));
-        assert!(!narrow.is_more_general(&wide));
+    fn more_general_with_contained_interval_like_scikit() {
+        let outer = Condition::from_specs(vec![(0, Predicate::Equals(1)), (1, interval(0.0, 10.0))]);
+        let inner = Condition::from_specs(vec![(1, interval(2.0, 4.0))]);
+        assert!(inner.is_more_general(&outer));
+        assert!(!outer.is_more_general(&inner));
+        let wider = Condition::from_specs(vec![(1, interval(0.0, 10.0))]);
+        let narrower = Condition::from_specs(vec![(0, Predicate::Equals(1)), (1, interval(2.0, 4.0))]);
+        assert!(!wider.is_more_general(&narrower));
     }
 
     #[test]
@@ -511,11 +527,11 @@ mod tests {
     }
 
     #[test]
-    fn not_more_general_with_different_discrete_value() {
+    fn more_general_ignores_discrete_value_like_scikit() {
         let first = Condition::from_specs(vec![(0, Predicate::Equals(1))]);
         let second =
             Condition::from_specs(vec![(0, Predicate::Equals(2)), (1, interval(0.0, 1.0))]);
-        assert!(!first.is_more_general(&second));
+        assert!(first.is_more_general(&second));
     }
 
     #[test]
@@ -642,9 +658,9 @@ mod tests {
 
     #[test]
     fn subsumes_cases() {
-        let general = Condition::from_specs(vec![(1, interval(0.0, 10.0))]);
+        let general = Condition::from_specs(vec![(1, interval(2.0, 4.0))]);
         let specific =
-            Condition::from_specs(vec![(0, Predicate::Equals(1)), (1, interval(2.0, 4.0))]);
+            Condition::from_specs(vec![(0, Predicate::Equals(1)), (1, interval(0.0, 10.0))]);
         let subsumer = rule(general.clone(), 1, 50, 1.0);
         let target = rule(specific.clone(), 1, 0, 0.0);
         assert!(subsumer.subsumes(&target, 20, 0.99));

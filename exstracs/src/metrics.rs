@@ -30,12 +30,14 @@ impl Metrics {
         let mut support = vec![0usize; n_classes];
         let mut predicted_count = vec![0usize; n_classes];
         let mut correct = 0usize;
-        for (&actual, &guess) in truth.iter().zip(predicted) {
+        for ((&actual, &guess), &covered) in truth.iter().zip(predicted).zip(covered) {
             support[actual as usize] += 1;
-            predicted_count[guess as usize] += 1;
-            if actual == guess {
-                true_positives[actual as usize] += 1;
-                correct += 1;
+            if covered {
+                predicted_count[guess as usize] += 1;
+                if actual == guess {
+                    true_positives[actual as usize] += 1;
+                    correct += 1;
+                }
             }
         }
         let covered_count = covered.iter().filter(|&&flag| flag).count();
@@ -130,7 +132,7 @@ mod tests {
         assert_eq!(metrics.n, 10);
         close(metrics.accuracy, 0.6);
         close(metrics.balanced_accuracy, 4.0 / 9.0);
-        close(metrics.macro_f1, 33.0 / 104.0);
+        close(metrics.macro_f1, 4.0 / 9.0);
         close(metrics.coverage, 0.8);
     }
 

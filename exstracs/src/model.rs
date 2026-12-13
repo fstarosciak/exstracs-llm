@@ -322,7 +322,8 @@ impl ExSTraCS {
     fn learn(&mut self, row: &[Value], label: u32, stats: &mut TrainStats) {
         let now = self.iteration;
         let mut match_set = self.population.match_set(row);
-        if self.vote(&match_set).class == label {
+        let prediction = self.vote(&match_set);
+        if prediction.covered && prediction.class == label {
             stats.correct += 1;
         }
         let mut correct_set: Vec<usize> = match_set
@@ -450,7 +451,7 @@ impl ExSTraCS {
             numerosity += f64::from(classifier.numerosity);
             weighted += classifier.ga_timestamp as f64 * f64::from(classifier.numerosity);
         }
-        now as f64 - weighted / numerosity > self.config.theta_ga
+        now as f64 - weighted / numerosity >= self.config.theta_ga
     }
 
     fn run_ga(&mut self, correct_set: &[usize], row: &[Value], label: u32, now: u64) {
@@ -475,11 +476,15 @@ impl ExSTraCS {
         let parent_two = self.population.classifiers()[second].clone();
         let mut condition_one = parent_one.condition.clone();
         let mut condition_two = parent_two.condition.clone();
-        let crossed = first != second
+        let crossed = condition_one != condition_two
             && self.rng.gen_bool(self.config.chi)
-            && ga::crossover(&mut condition_one, &mut condition_two, &mut self.rng);
+            && ga::crossover(&mut condition_one, &mut condition_two, self.rsl, &mut self.rng);
+        let has_continuous = self
+            .schema
+            .attributes
+            .iter()
+            .any(|attribute| !attribute.is_discrete());
         for condition in [&mut condition_one, &mut condition_two] {
-            ga::enforce_specificity_limit(condition, self.rsl, &mut self.rng);
             ga::mutate(
                 condition,
                 row,
@@ -488,6 +493,9 @@ impl ExSTraCS {
                 self.rsl,
                 &mut self.rng,
             );
+            if has_continuous {
+                ga::range_check(condition, &self.schema);
+            }
         }
         let offspring = [
             (condition_one, &parent_one, &parent_two),
@@ -512,7 +520,7 @@ impl ExSTraCS {
             (
                 (own.fitness + other.fitness) / 2.0,
                 (own.accuracy + other.accuracy) / 2.0,
-                (own.avg_match_set_size + other.avg_match_set_size) / 2.0,
+                own.avg_match_set_size,
             )
         } else {
             (own.fitness, own.accuracy, own.avg_match_set_size)
@@ -541,6 +549,9 @@ impl ExSTraCS {
     }
 
     fn insert_offspring(&mut self, child: Classifier, first: usize, second: usize) {
+        if child.condition.is_empty() {
+            return;
+        }
         if self.config.do_ga_subsumption {
             for parent in [first, second] {
                 let candidate = &self.population.classifiers()[parent];
@@ -605,13 +616,17 @@ impl ExSTraCS {
         if classifier.numerosity == 0 {
             return 0.0;
         }
-        let vote = classifier.avg_match_set_size * f64::from(classifier.numerosity);
-        if classifier.experience > self.config.theta_del
-            && classifier.fitness < self.config.delta * mean_fitness
+        let numerosity = f64::from(classifier.numerosity);
+        let vote = classifier.avg_match_set_size * numerosity;
+        let normalised_fitness = classifier.fitness / numerosity;
+        if normalised_fitness >= self.config.delta * mean_fitness
+            || classifier.experience < self.config.theta_del
         {
-            vote * mean_fitness / classifier.fitness.max(self.config.init_fitness)
-        } else {
             vote
+        } else if classifier.fitness == 0.0 {
+            vote * mean_fitness / (self.config.init_fitness / numerosity)
+        } else {
+            vote * mean_fitness / normalised_fitness
         }
     }
 
@@ -619,19 +634,22 @@ impl ExSTraCS {
         let n_classes = self.schema.n_classes();
         let classifiers = self.population.classifiers();
         let mut votes = vec![0.0; n_classes];
-        let mut present = vec![false; n_classes];
+        let mut numerosity = vec![0.0; n_classes];
+        let mut timestamps = vec![0.0; n_classes];
         for &index in match_set {
             let classifier = &classifiers[index];
             if classifier.numerosity == 0 {
                 continue;
             }
             let class = classifier.class as usize;
-            votes[class] += classifier.fitness * f64::from(classifier.numerosity);
-            present[class] = true;
+            let weight = self.class_counts[class] as f64;
+            votes[class] += classifier.fitness * f64::from(classifier.numerosity) * weight;
+            numerosity[class] += f64::from(classifier.numerosity);
+            timestamps[class] += classifier.birth_iteration as f64;
         }
         let mut best: Option<usize> = None;
         for class in 0..n_classes {
-            if !present[class] {
+            if votes[class] <= 0.0 {
                 continue;
             }
             best = match best {
@@ -639,7 +657,9 @@ impl ExSTraCS {
                 Some(current) => {
                     let better = votes[class] > votes[current]
                         || (votes[class] == votes[current]
-                            && self.class_counts[class] > self.class_counts[current]);
+                            && (numerosity[class] > numerosity[current]
+                                || (numerosity[class] == numerosity[current]
+                                    && timestamps[class] >= timestamps[current])));
                     Some(if better { class } else { current })
                 }
             };
@@ -690,6 +710,90 @@ mod tests {
         let mut model = ExSTraCS::new(Config::default(), &data).unwrap();
         model.train(&data, 200).unwrap();
         model
+    }
+
+    fn golden_classifier(
+        id: u64,
+        class: u32,
+        numerosity: u32,
+        experience: u32,
+        fitness: f64,
+        ave_match_set_size: f64,
+        birth: u64,
+    ) -> Classifier {
+        let mut classifier = Classifier::new(
+            id,
+            Condition::new(),
+            class,
+            Origin::Covering,
+            birth,
+            fitness,
+            ave_match_set_size,
+        );
+        classifier.numerosity = numerosity;
+        classifier.experience = experience;
+        classifier.accuracy = fitness;
+        classifier
+    }
+
+    #[test]
+    fn deletion_vote_matches_scikit_golden_vectors() {
+        let data = dataset();
+        let model = ExSTraCS::new(Config::default(), &data).unwrap();
+        let mean_fitness = 1.0;
+        let c = golden_classifier(0, 0, 2, 100, 0.5, 10.0, 0);
+        assert_eq!(model.deletion_vote(&c, mean_fitness), 20.0);
+        let c = golden_classifier(0, 0, 2, 100, 0.05, 10.0, 0);
+        assert_eq!(model.deletion_vote(&c, mean_fitness), 800.0);
+        let c = golden_classifier(0, 0, 2, 100, 0.0, 10.0, 0);
+        assert_eq!(model.deletion_vote(&c, mean_fitness), 4000.0);
+        let c = golden_classifier(0, 0, 1, 5, 0.0, 10.0, 0);
+        assert_eq!(model.deletion_vote(&c, mean_fitness), 10.0);
+    }
+
+    #[test]
+    fn vote_matches_scikit_golden_vectors() {
+        let table = Table {
+            header: vec!["a".into(), "class".into()],
+            rows: (0..12)
+                .map(|i| vec!["0".into(), if i < 10 { "0" } else { "1" }.to_string()])
+                .collect(),
+        };
+        let data = Dataset::from_table(&table, &LoadOptions::default()).unwrap();
+        let mut model = ExSTraCS::new(Config::default(), &data).unwrap();
+        model.population.push(golden_classifier(0, 0, 1, 10, 0.5, 1.0, 1));
+        model.population.push(golden_classifier(1, 1, 1, 10, 2.0, 1.0, 2));
+        let prediction = model.vote(&[0, 1]);
+        assert_eq!(prediction.class, 0);
+        assert!(prediction.covered);
+        let prediction = model.vote(&[1]);
+        assert_eq!(prediction.class, 1);
+        assert!(prediction.covered);
+        let prediction = model.vote(&[]);
+        assert_eq!(prediction.class, 0);
+        assert!(!prediction.covered);
+    }
+
+    #[test]
+    fn vote_tie_breaks_by_numerosity_then_timestamp_like_scikit() {
+        let table = Table {
+            header: vec!["a".into(), "class".into()],
+            rows: vec![
+                vec!["0".into(), "0".into()],
+                vec!["0".into(), "1".into()],
+            ],
+        };
+        let data = Dataset::from_table(&table, &LoadOptions::default()).unwrap();
+        let mut model = ExSTraCS::new(Config::default(), &data).unwrap();
+        model.population.push(golden_classifier(0, 0, 1, 10, 1.0, 1.0, 9));
+        model.population.push(golden_classifier(1, 1, 2, 10, 0.5, 1.0, 1));
+        let prediction = model.vote(&[0, 1]);
+        assert_eq!(prediction.class, 1);
+        let mut model = ExSTraCS::new(Config::default(), &data).unwrap();
+        model.population.push(golden_classifier(0, 0, 1, 10, 1.0, 1.0, 9));
+        model.population.push(golden_classifier(1, 1, 1, 10, 1.0, 1.0, 1));
+        let prediction = model.vote(&[0, 1]);
+        assert_eq!(prediction.class, 0);
     }
 
     #[test]

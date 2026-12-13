@@ -2,7 +2,7 @@ use rand::Rng;
 
 use crate::classifier::{Classifier, Condition, Predicate};
 use crate::config::Selection;
-use crate::data::{Schema, Value};
+use crate::data::{AttributeKind, Schema, Value};
 
 pub fn select_parent<R: Rng + ?Sized>(
     classifiers: &[Classifier],
@@ -55,10 +55,11 @@ fn roulette<R: Rng + ?Sized>(classifiers: &[Classifier], set: &[usize], rng: &mu
 pub fn crossover<R: Rng + ?Sized>(
     first: &mut Condition,
     second: &mut Condition,
+    rsl: usize,
     rng: &mut R,
 ) -> bool {
-    let original_first = first.clone();
-    let original_second = second.clone();
+    let original_first_attrs: Vec<usize> =
+        first.specs().iter().map(|&(attribute, _)| attribute).collect();
     let mut attributes: Vec<usize> = first
         .specs()
         .iter()
@@ -67,6 +68,7 @@ pub fn crossover<R: Rng + ?Sized>(
         .collect();
     attributes.sort_unstable();
     attributes.dedup();
+    let mut changed = false;
     for attribute in attributes {
         match (
             first.get(attribute).copied(),
@@ -76,43 +78,60 @@ pub fn crossover<R: Rng + ?Sized>(
                 if rng.gen_bool(0.5) {
                     first.remove(attribute);
                     second.set(attribute, predicate);
+                    changed = true;
                 }
             }
             (None, Some(predicate)) => {
                 if rng.gen_bool(0.5) {
                     second.remove(attribute);
                     first.set(attribute, predicate);
-                }
-            }
-            (Some(Predicate::Equals(a)), Some(Predicate::Equals(b))) => {
-                if rng.gen_bool(0.5) {
-                    first.set(attribute, Predicate::Equals(b));
-                    second.set(attribute, Predicate::Equals(a));
+                    changed = true;
                 }
             }
             (
                 Some(Predicate::Interval {
-                    low: mut first_low,
-                    high: mut first_high,
+                    low: first_low,
+                    high: first_high,
                 }),
                 Some(Predicate::Interval {
-                    low: mut second_low,
-                    high: mut second_high,
+                    low: second_low,
+                    high: second_high,
                 }),
             ) => {
-                if rng.gen_bool(0.5) {
-                    std::mem::swap(&mut first_low, &mut second_low);
+                let new_min = first_low.min(second_low).min(first_high).min(second_high);
+                let new_max = first_low.max(second_low).max(first_high).max(second_high);
+                match rng.gen_range(0..4) {
+                    0 => {
+                        first.set(attribute, ordered_interval(second_low, first_high));
+                        second.set(attribute, ordered_interval(first_low, second_high));
+                    }
+                    1 => {
+                        first.set(attribute, ordered_interval(first_low, second_high));
+                        second.set(attribute, ordered_interval(second_low, first_high));
+                    }
+                    2 => {
+                        first.set(attribute, ordered_interval(new_min, new_max));
+                        second.remove(attribute);
+                    }
+                    _ => {
+                        second.set(attribute, ordered_interval(new_min, new_max));
+                        first.remove(attribute);
+                    }
                 }
-                if rng.gen_bool(0.5) {
-                    std::mem::swap(&mut first_high, &mut second_high);
-                }
-                first.set(attribute, ordered_interval(first_low, first_high));
-                second.set(attribute, ordered_interval(second_low, second_high));
+                changed = true;
             }
             _ => {}
         }
     }
-    *first != original_first || *second != original_second
+    enforce_specificity_limit(first, rsl, rng);
+    enforce_specificity_limit(second, rsl, rng);
+    let mut second_attrs: Vec<usize> =
+        second.specs().iter().map(|&(attribute, _)| attribute).collect();
+    second_attrs.sort_unstable();
+    if changed && original_first_attrs == second_attrs {
+        changed = false;
+    }
+    changed
 }
 
 fn ordered_interval(low: f64, high: f64) -> Predicate {
@@ -150,48 +169,144 @@ pub fn mutate<R: Rng + ?Sized>(
     rng: &mut R,
 ) -> bool {
     let original = condition.clone();
-    for (attribute, definition) in schema.attributes.iter().enumerate() {
-        if !rng.gen_bool(mu) {
-            continue;
+    let n_attributes = schema.attributes.len();
+    let max_steps = (n_attributes * 8).max(64);
+    let mut steps = 0usize;
+    while steps < max_steps && rng.gen_bool(mu) {
+        steps += 1;
+    }
+    let len = condition.len();
+    let low_lim = 1.max(len.saturating_sub(steps));
+    let mut high_lim = rsl.min(len + steps);
+    if len == 0 {
+        high_lim = 1;
+    }
+    high_lim = high_lim.max(low_lim);
+    let new_spec = rng.gen_range(low_lim..=high_lim);
+    let specified = |condition: &Condition| -> Vec<usize> {
+        condition.specs().iter().map(|&(attribute, _)| attribute).collect()
+    };
+    if new_spec == len && rng.gen_bool(1.0 - mu) {
+        let current = specified(condition);
+        let target = current[rng.gen_range(0..current.len())];
+        generalize_one(condition, schema, target, rng);
+        if condition.len() < n_attributes {
+            let mut pick_list: Vec<usize> = (0..n_attributes)
+                .filter(|attribute| condition.get(*attribute).is_none())
+                .collect();
+            let pick = pick_list.remove(rng.gen_range(0..pick_list.len()));
+            if let Some(predicate) = Predicate::cover(&schema.attributes[pick], row[pick], rng) {
+                condition.set(pick, predicate);
+            }
         }
-        match condition.get(attribute).copied() {
-            Some(Predicate::Interval { low, high }) => {
-                let coin = rng.gen_bool(0.5);
-                let range = definition.range();
-                if coin && range > 0.0 {
-                    let delta = rng.gen::<f64>() * 0.5 * range;
-                    let negative = rng.gen_bool(0.5);
-                    let move_low = rng.gen_bool(0.5);
-                    let shift = if negative { -delta } else { delta };
-                    let (new_low, new_high) = if move_low {
-                        (low + shift, high)
-                    } else {
-                        (low, high + shift)
-                    };
-                    let candidate = Predicate::Interval {
-                        low: new_low,
-                        high: new_high,
-                    };
-                    if new_low <= new_high && candidate.matches(row[attribute]) {
-                        condition.set(attribute, candidate);
-                    }
-                } else {
-                    condition.remove(attribute);
-                }
+        enforce_specificity_limit(condition, rsl, rng);
+    } else if new_spec > len {
+        let change = new_spec - len;
+        let mut pick_list: Vec<usize> = (0..n_attributes)
+            .filter(|attribute| condition.get(*attribute).is_none())
+            .collect();
+        let amount = change.min(pick_list.len());
+        for _ in 0..amount {
+            let position = rng.gen_range(0..pick_list.len());
+            let pick = pick_list.swap_remove(position);
+            if let Some(predicate) = Predicate::cover(&schema.attributes[pick], row[pick], rng) {
+                condition.set(pick, predicate);
             }
-            Some(Predicate::Equals(_)) => {
-                condition.remove(attribute);
-            }
-            None => {
-                if condition.len() < rsl {
-                    if let Some(predicate) = Predicate::cover(definition, row[attribute], rng) {
-                        condition.set(attribute, predicate);
-                    }
-                }
-            }
+        }
+    } else if new_spec < len {
+        let change = len - new_spec;
+        let current = specified(condition);
+        let amount = change.min(current.len());
+        let picks = rand::seq::index::sample(rng, current.len(), amount);
+        for position in picks.iter() {
+            generalize_one(condition, schema, current[position], rng);
         }
     }
     *condition != original
+}
+
+fn generalize_one<R: Rng + ?Sized>(
+    condition: &mut Condition,
+    schema: &Schema,
+    attribute: usize,
+    rng: &mut R,
+) {
+    let continuous = matches!(
+        condition.get(attribute),
+        Some(Predicate::Interval { .. })
+    ) && !schema.attributes[attribute].is_discrete();
+    if !continuous || rng.gen_bool(0.5) {
+        condition.remove(attribute);
+    } else {
+        mutate_continuous(condition, &schema.attributes[attribute], attribute, rng);
+    }
+}
+
+fn mutate_continuous<R: Rng + ?Sized>(
+    condition: &mut Condition,
+    attribute: &crate::data::Attribute,
+    index: usize,
+    rng: &mut R,
+) {
+    let Some(Predicate::Interval { low, high }) = condition.get(index).copied() else {
+        return;
+    };
+    let range = attribute.range();
+    let mutate_range = rng.gen::<f64>() * 0.5 * range;
+    let (new_low, new_high) = if rng.gen_bool(0.5) {
+        if rng.gen_bool(0.5) {
+            (low + mutate_range, high)
+        } else {
+            (low - mutate_range, high)
+        }
+    } else if rng.gen_bool(0.5) {
+        (low, high + mutate_range)
+    } else {
+        (low, high - mutate_range)
+    };
+    condition.set(index, ordered_interval(new_low, new_high));
+}
+
+pub fn range_check(condition: &mut Condition, schema: &Schema) {
+    let mut index = 0;
+    while index < condition.len() {
+        let attribute = condition.specs()[index].0;
+        let definition = &schema.attributes[attribute];
+        if definition.is_discrete() {
+            index += 1;
+            continue;
+        }
+        let Some(Predicate::Interval { low, high }) = condition.get(attribute).copied() else {
+            index += 1;
+            continue;
+        };
+        let (true_min, true_max) = match &definition.kind {
+            AttributeKind::Continuous { min, max } => (*min, *max),
+            AttributeKind::Discrete { .. } => (0.0, 0.0),
+        };
+        let buffer = (true_max - true_min) * 0.1;
+        if low <= true_min && high >= true_max {
+            condition.remove(attribute);
+            return;
+        } else if low + buffer < true_min {
+            condition.set(
+                attribute,
+                Predicate::Interval {
+                    low: true_min - buffer,
+                    high,
+                },
+            );
+        } else if high - buffer > true_max {
+            condition.set(
+                attribute,
+                Predicate::Interval {
+                    low,
+                    high: true_min + buffer,
+                },
+            );
+        }
+        index += 1;
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +384,12 @@ mod tests {
             Value::Continuous(-1.5),
             Value::Missing,
         ]
+    }
+
+    fn row_without_missing() -> Vec<Value> {
+        let mut row = row();
+        row[4] = Value::Continuous(0.15);
+        row
     }
 
     fn first_parent() -> Condition {
@@ -398,25 +519,17 @@ mod tests {
     }
 
     #[test]
-    fn crossover_preserves_matching_row() {
-        let row = row();
+    fn crossover_keeps_intervals_ordered_and_reports_changes() {
         let total = first_parent().len() + second_parent().len();
-        assert!(first_parent().matches(&row));
-        assert!(second_parent().matches(&row));
         let mut any_change = false;
         for seed in 0..200 {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             let mut first = first_parent();
             let mut second = second_parent();
-            let changed = crossover(&mut first, &mut second, &mut rng);
-            assert_eq!(
-                changed,
-                first != first_parent() || second != second_parent()
-            );
+            let changed = crossover(&mut first, &mut second, 5, &mut rng);
             any_change |= changed;
-            assert!(first.matches(&row));
-            assert!(second.matches(&row));
-            assert_eq!(first.len() + second.len(), total);
+            assert!(first.len() + second.len() <= total);
+            assert!(first.len() <= 5 && second.len() <= 5);
             assert!(intervals_ordered(&first));
             assert!(intervals_ordered(&second));
         }
@@ -441,22 +554,35 @@ mod tests {
                     high: 3.0,
                 },
             )]);
-            crossover(&mut first, &mut second, &mut rng);
+            crossover(&mut first, &mut second, 5, &mut rng);
             assert!(intervals_ordered(&first));
             assert!(intervals_ordered(&second));
         }
     }
 
     #[test]
-    fn crossover_with_identical_parents_returns_false() {
+    fn crossover_with_identical_parents_only_swaps_or_merges() {
         for seed in 0..100 {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             let mut first = first_parent();
             let mut second = first_parent();
-            assert!(!crossover(&mut first, &mut second, &mut rng));
-            assert_eq!(first, first_parent());
-            assert_eq!(second, first_parent());
+            crossover(&mut first, &mut second, 5, &mut rng);
+            assert!(intervals_ordered(&first));
+            assert!(intervals_ordered(&second));
         }
+    }
+
+    #[test]
+    fn crossover_can_move_attributes_between_parents() {
+        let mut moved = false;
+        for seed in 0..200 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut first = first_parent();
+            let mut second = second_parent();
+            crossover(&mut first, &mut second, 5, &mut rng);
+            moved |= first != first_parent() || second != second_parent();
+        }
+        assert!(moved);
     }
 
     #[test]
@@ -471,7 +597,7 @@ mod tests {
             },
         )]);
         let (first_before, second_before) = (first.clone(), second.clone());
-        assert!(!crossover(&mut first, &mut second, &mut rng));
+        assert!(!crossover(&mut first, &mut second, 5, &mut rng));
         assert_eq!(first, first_before);
         assert_eq!(second, second_before);
         assert_eq!(rng.gen::<u64>(), ChaCha8Rng::seed_from_u64(9).gen::<u64>());
@@ -523,26 +649,28 @@ mod tests {
     }
 
     #[test]
-    fn mutate_with_zero_rate_is_noop() {
+    fn mutate_with_zero_rate_keeps_specificity_like_scikit() {
         let schema = schema();
-        let row = row();
+        let row = row_without_missing();
         for seed in 0..50 {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
             let mut condition = first_parent();
-            assert!(!mutate(&mut condition, &row, &schema, 0.0, 5, &mut rng));
-            assert_eq!(condition, first_parent());
+            let before = condition.clone();
+            mutate(&mut condition, &row, &schema, 0.0, 5, &mut rng);
+            assert!(condition.len() == before.len() || condition.len() == before.len() + 1);
+            assert!(condition.len() <= 5);
+            assert!(intervals_ordered(&condition));
             let mut empty = Condition::new();
-            assert!(!mutate(&mut empty, &row, &schema, 0.0, 5, &mut rng));
-            assert!(empty.is_empty());
+            mutate(&mut empty, &row, &schema, 0.0, 5, &mut rng);
+            assert_eq!(empty.len(), 1);
         }
     }
 
     #[test]
-    fn mutate_with_full_rate_keeps_matching_and_respects_rsl() {
+    fn mutate_with_high_rate_respects_rsl_and_keeps_intervals_ordered() {
         let schema = schema();
-        let row = row();
+        let row = row_without_missing();
         let starts = [
-            (Condition::new(), 0),
             (Condition::new(), 1),
             (Condition::new(), 2),
             (first_parent(), 3),
@@ -555,9 +683,8 @@ mod tests {
                 let mut condition = start.clone();
                 for _ in 0..10 {
                     let before = condition.clone();
-                    let changed = mutate(&mut condition, &row, &schema, 1.0, *rsl, &mut rng);
+                    let changed = mutate(&mut condition, &row, &schema, 0.9, *rsl, &mut rng);
                     assert_eq!(changed, condition != before);
-                    assert!(condition.matches(&row));
                     assert!(condition.len() <= *rsl);
                     assert!(intervals_ordered(&condition));
                 }
@@ -566,19 +693,50 @@ mod tests {
     }
 
     #[test]
-    fn mutate_with_full_rate_generalises_equals_and_covers_free_slots() {
+    fn mutate_can_generalise_and_specify() {
         let schema = schema();
-        let row = row();
-        let mut rng = ChaCha8Rng::seed_from_u64(21);
-        let mut condition =
-            Condition::from_specs(vec![(0, Predicate::Equals(1)), (2, Predicate::Equals(0))]);
-        assert!(mutate(&mut condition, &row, &schema, 1.0, 2, &mut rng));
-        assert_eq!(condition.get(0), None);
-        assert_eq!(condition.get(2), None);
-        assert!(condition.get(1).is_some());
-        assert!(condition.get(3).is_some());
-        assert_eq!(condition.get(4), None);
-        assert!(condition.matches(&row));
+        let row = row_without_missing();
+        let start = Condition::from_specs(vec![(0, Predicate::Equals(1)), (2, Predicate::Equals(0))]);
+        let mut saw_shorter = false;
+        let mut saw_longer = false;
+        for seed in 0..200 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut condition = start.clone();
+            mutate(&mut condition, &row, &schema, 0.9, 4, &mut rng);
+            saw_shorter |= condition.len() < start.len();
+            saw_longer |= condition.len() > start.len();
+        }
+        assert!(saw_shorter);
+        assert!(saw_longer);
+    }
+
+    #[test]
+    fn range_check_removes_interval_enclosing_the_whole_domain() {
+        let schema = schema();
+        let mut condition = Condition::from_specs(vec![(
+            1,
+            Predicate::Interval {
+                low: -1.0,
+                high: 11.0,
+            },
+        )]);
+        range_check(&mut condition, &schema);
+        assert!(condition.is_empty());
+        let mut condition = Condition::from_specs(vec![(
+            1,
+            Predicate::Interval {
+                low: 2.0,
+                high: 6.0,
+            },
+        )]);
+        range_check(&mut condition, &schema);
+        assert_eq!(
+            condition.get(1),
+            Some(&Predicate::Interval {
+                low: 2.0,
+                high: 6.0
+            })
+        );
     }
 
     #[test]
@@ -608,7 +766,7 @@ mod tests {
             }
             let mut first = first_parent();
             let mut second = second_parent();
-            crossover(&mut first, &mut second, &mut rng);
+            crossover(&mut first, &mut second, 5, &mut rng);
             let mut child = first.clone();
             for _ in 0..5 {
                 mutate(&mut child, &row, &schema, 0.5, 4, &mut rng);

@@ -136,6 +136,26 @@ ignored 11-bit test in release mode. Notes from review and runs:
 - For numeric columns treated as discrete, categories are the raw CSV strings, so "1" and "1.0"
   are different values.
 
+Status (2026-11-22): M2 golden-vector alignment with scikit-ExSTraCS 1.1.1 done. The behaviours
+listed in section 3 were probed against the scikit-ExSTraCS source and fixed in the crate:
+
+- continuous match uses strict bounds (`low < v < high`) and missing values match nothing
+  (scikit `Classifier.match` returns False for `None`); was: inclusive bounds, missing matched any
+  predicate;
+- `is_more_general` follows scikit: strictly fewer specified attributes, discrete values not
+  compared (presence only), continuous subsumer interval must be contained in the subsumee's
+  (`self.low >= cl.low && self.high <= cl.high`);
+- deletion vote follows scikit `getDelProp`, including the `fitness / numerosity` normalisation
+  and the `fitness == 0` branch (`ave * num * mean / (init_fitness / num)`);
+- prediction vote is `fitness * numerosity * class_count[class]` with scikit's tie-break chain
+  (numerosity, then birth timestamp); an empty match set or all-zero votes is uncovered and
+  counts as incorrect in the metrics (scikit returns `None` there), coverage is reported
+  separately;
+- GA runs when `iteration - mean_ga_timestamp >= theta_GA` (scikit uses `<` to skip).
+
+Golden vectors for these units are codified as tests in `model.rs` / `classifier.rs`.
+Benchmark results (M1/K2) are in `../../bench/REPORT.md`.
+
 ## 5. Acceptance checks for this step
 
 - `cargo build`, `cargo test` and `cargo clippy --all-targets -- -D warnings` pass.

@@ -207,7 +207,7 @@ fn fixed_corrupted_rules_are_always_wrong() {
     model.train(&data, 640).unwrap();
     let metrics = model.evaluate(&data);
     assert_eq!(metrics.accuracy, 0.0);
-    assert_eq!(metrics.coverage, 1.0);
+    assert_eq!(metrics.coverage, 0.0);
     assert!(model
         .population()
         .classifiers()
